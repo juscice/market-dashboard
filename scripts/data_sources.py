@@ -466,17 +466,64 @@ def fetch_sse_etf_shares_for_date(day: str) -> dict[str, float]:
     return out
 
 
+def fetch_szse_etf_shares_latest(target_codes: set[str] | None = None) -> tuple[str | None, dict[str, float]]:
+    """深交所官方最新交易日 ETF 份额快照，返回 (snap_date, {code: shares_yi(亿份)})。"""
+    out: dict[str, float] = {}
+    snap_date: str | None = None
+    page = 1
+    max_pages = 50
+    while page <= max_pages:
+        resp = SESSION.get(
+            SZSE_FUND_LIST_URL,
+            params={
+                "SHOWTYPE": "JSON",
+                "CATALOGID": "1000_lf",
+                "TABKEY": "tab1",
+                "selectJjlb": "ETF",
+                "PAGENO": page,
+            },
+            headers={"Referer": "https://fund.szse.cn/"},
+            timeout=(12, 20),
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        table = payload[0] if isinstance(payload, list) and payload else None
+        if not isinstance(table, dict):
+            break
+        meta = table.get("metadata") or {}
+        if snap_date is None:
+            sub = str(meta.get("subname") or "").strip()
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", sub):
+                snap_date = sub
+            max_pages = min(int(meta.get("pagecount") or 1), 60)
+        rows = table.get("data") or []
+        if not rows:
+            break
+        for rec in rows:
+            m_code = re.search(r"<u>(\d{6})</u>", str(rec.get("sys_key", "")))
+            m_sh = re.search(r">([\d,\.]+)</a>", str(rec.get("dqgm", "")))
+            if m_code and m_sh:
+                c = m_code.group(1)
+                if target_codes is None or c in target_codes:
+                    out[c] = round(float(m_sh.group(1).replace(",", "")) / 10000.0, 4)
+        if target_codes and target_codes.issubset(out.keys()):
+            break
+        page += 1
+        time.sleep(0.15)
+    return snap_date, out
+
+
 def fetch_national_team_bundle(cfg: dict[str, Any], cache_file: Path) -> dict[str, Any]:
     """
     获取“国家队”16只核心宽基ETF份额走势 + 中信股指期货持仓 + 官方基准。
     数据源策略：
     1. 拉取参考基准 etf.maomaoci-a.com/data/data.json（汇总上交所+深交所+中金所前20会员+2025年报官方基线）；
-    2. 直连上交所官方接口验证/补充最新交易日沪市ETF份额，并写入本地持久化缓存 data/etf_history_cache.json；
+    2. 若官方上交所/深交所已公布比聚合源更新的交易日，自动直连两所接口 + 腾讯收盘价补齐最新交易日份额与估算净流入；
     3. 计算组合总份额(亿份)、组合总规模(亿元)、单日/累计估算净流入(亿元)及估算国家队持仓占全A市值比重。
     """
     upstream_url = cfg["upstream_url"]
     data: dict[str, Any] | None = None
-    source_note = "上交所 / 深交所 / 中金所（参考聚合源 etf.maomaoci-a.com + 官方直连核验）"
+    source_note = "上交所 / 深交所 / 中金所（参考聚合源 etf.maomaoci-a.com + 官方直连补齐与核验）"
 
     try:
         resp = SESSION.get(upstream_url, params={"t": int(time.time())}, timeout=(12, 25))
@@ -495,17 +542,51 @@ def fetch_national_team_bundle(cfg: dict[str, Any], cache_file: Path) -> dict[st
     etfs: list[dict[str, Any]] = data.get("etfs") or cfg["etfs"]
     series: dict[str, dict[str, list[float | None]]] = data.get("series", {})
     codes = [e["code"] for e in etfs]
+    sz_codes = {e["code"] for e in etfs if str(e.get("exch", "")).upper() == "SZ"}
 
-    # Cross-verify latest SH ETF shares directly with official SSE API (non-blocking)
+    # Check if official SZSE + SSE already have a newer trading day than upstream etf.maomaoci-a.com
     sse_verified_date = None
     if dates:
+        latest_day = dates[-1]
         try:
-            latest_day = dates[-1]
-            sse_map = fetch_sse_etf_shares_for_date(latest_day)
-            if sse_map:
-                sse_verified_date = latest_day
+            sz_date, sz_map = fetch_szse_etf_shares_latest(sz_codes)
+            if sz_date and sz_date > latest_day:
+                sh_map = fetch_sse_etf_shares_for_date(sz_date)
+                if sh_map and sz_map:
+                    tq_etfs = tencent_quote(codes)
+                    dates.append(sz_date)
+                    for e in etfs:
+                        c = e["code"]
+                        s_obj = series.setdefault(c, {"shares": [], "close": [], "flow": []})
+                        sh_arr = s_obj.setdefault("shares", [])
+                        cl_arr = s_obj.setdefault("close", [])
+                        fl_arr = s_obj.setdefault("flow", [])
+                        prev_sh = next((x for x in reversed(sh_arr) if x is not None), None)
+                        prev_cl = next((x for x in reversed(cl_arr) if x is not None), None)
+                        new_sh = sh_map.get(c) if str(e.get("exch", "")).upper() == "SH" else sz_map.get(c)
+                        q = tq_etfs.get(c)
+                        new_cl = round(q["price"], 3) if (q and q.get("price", 0) > 0) else prev_cl
+                        new_fl = (
+                            round((new_sh - prev_sh) * new_cl, 2)
+                            if (new_sh is not None and prev_sh is not None and new_cl is not None)
+                            else 0.0
+                        )
+                        sh_arr.append(round(new_sh, 2) if new_sh is not None else prev_sh)
+                        cl_arr.append(new_cl)
+                        fl_arr.append(new_fl)
+                    sse_verified_date = sz_date
+                    latest_day = sz_date
+            if sse_verified_date is None:
+                sse_map = fetch_sse_etf_shares_for_date(latest_day)
+                if sse_map:
+                    sse_verified_date = latest_day
         except Exception:
-            sse_verified_date = None
+            try:
+                sse_map = fetch_sse_etf_shares_for_date(latest_day)
+                if sse_map:
+                    sse_verified_date = latest_day
+            except Exception:
+                sse_verified_date = None
 
     # Compute daily aggregate series: total shares (亿份), total AUM (亿元), daily net flow (亿元), cumulative flow (亿元)
     n = len(dates)
