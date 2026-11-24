@@ -1094,6 +1094,8 @@
         quoteDate = `${rawDt.slice(0, 4)}-${rawDt.slice(4, 6)}-${rawDt.slice(6, 8)}`;
       }
       const origKey = keyOf[key] || key;
+      const rawShares = f(72) || f(73) || f(76);
+      const sharesYi = rawShares > 1e7 ? roundOpt(rawShares / 1e8, 4) : null;
       out[origKey] = {
         symbol: key,
         name: vals[1],
@@ -1116,6 +1118,7 @@
         pb: f(46),
         vol_ratio: f(49),
         pe_static: f(52),
+        shares_yi: sharesYi,
       };
     }
     return out;
@@ -1452,6 +1455,291 @@
     return out;
   }
 
+  function recomputeNationalTeamState(G, liveQuotes, estAllAMcap) {
+    const dates = G.dates || [];
+    const etfs = G.etfs || [];
+    const series = G.series || {};
+    const codes = etfs.map((e) => e.code);
+    const n = dates.length;
+    if (!n || !codes.length) return;
+
+    const aShareTotalMcap =
+      estAllAMcap && estAllAMcap > 100000
+        ? estAllAMcap
+        : (G.summary && G.summary.a_share_total_mcap_yi) || 950000;
+
+    const totalShares = [];
+    const totalAum = [];
+    const totalFlow = [];
+    const cumFlow = [];
+    const estASharePct = [];
+    const lastS = {};
+    const lastP = {};
+    let runningCum = 0;
+
+    for (let i = 0; i < n; i++) {
+      let daySh = 0;
+      let dayAum = 0;
+      let dayFl = 0;
+      for (const c of codes) {
+        const sObj = series[c] || {};
+        const shArr = sObj.shares || [];
+        const clArr = sObj.close || [];
+        const flArr = sObj.flow || [];
+        const sh = i < shArr.length && shArr[i] != null ? Number(shArr[i]) : lastS[c];
+        const cl = i < clArr.length && clArr[i] != null ? Number(clArr[i]) : lastP[c];
+        const fl = i < flArr.length && flArr[i] != null ? Number(flArr[i]) : 0;
+        if (sh != null && Number.isFinite(sh)) {
+          lastS[c] = sh;
+          daySh += sh;
+        }
+        if (cl != null && Number.isFinite(cl)) {
+          lastP[c] = cl;
+        }
+        if (sh != null && cl != null && Number.isFinite(sh) && Number.isFinite(cl)) {
+          dayAum += sh * cl;
+        }
+        if (Number.isFinite(fl)) dayFl += fl;
+      }
+      runningCum += dayFl;
+      totalShares.push(roundOpt(daySh, 2));
+      totalAum.push(roundOpt(dayAum, 1));
+      totalFlow.push(roundOpt(dayFl, 2));
+      cumFlow.push(roundOpt(runningCum, 2));
+      estASharePct.push(roundOpt((dayAum / aShareTotalMcap) * 100, 2));
+    }
+
+    const oldRowMap = {};
+    for (const r of G.rows || []) oldRowMap[r.code] = r;
+
+    const rows = [];
+    let liveAumSum = 0;
+    let livePriceCount = 0;
+    for (const e of etfs) {
+      const c = e.code;
+      const sObj = series[c] || {};
+      const shArr = sObj.shares || [];
+      const clArr = sObj.close || [];
+      const flArr = sObj.flow || [];
+
+      let lsIdx = -1;
+      for (let i = n - 1; i >= 0; i--) {
+        if (i < shArr.length && shArr[i] != null) { lsIdx = i; break; }
+      }
+      let psIdx = -1;
+      for (let i = lsIdx - 1; i >= 0; i--) {
+        if (shArr[i] != null) { psIdx = i; break; }
+      }
+      let lcIdx = -1;
+      for (let i = n - 1; i >= 0; i--) {
+        if (i < clArr.length && clArr[i] != null) { lcIdx = i; break; }
+      }
+
+      const curSh = lsIdx >= 0 ? Number(shArr[lsIdx]) : null;
+      const prevSh = psIdx >= 0 ? Number(shArr[psIdx]) : null;
+      const dSh = curSh != null && prevSh != null ? roundOpt(curSh - prevSh, 2) : null;
+      let curCl = lcIdx >= 0 ? Number(clArr[lcIdx]) : null;
+      const q = liveQuotes && liveQuotes[c];
+      if (q && q.price > 0) {
+        curCl = roundOpt(q.price, 3);
+        livePriceCount++;
+      } else if (curCl != null) {
+        curCl = roundOpt(curCl, 3);
+      }
+
+      const flow1 = flArr.length ? roundOpt(Number(flArr[flArr.length - 1]), 2) : null;
+      const sumLast = (arr, k) =>
+        roundOpt(
+          arr.slice(-k).reduce((acc, v) => acc + (v != null && Number.isFinite(Number(v)) ? Number(v) : 0), 0),
+          2
+        );
+      const flow5 = sumLast(flArr, 5);
+      const flow20 = sumLast(flArr, 20);
+      const aum = curSh != null && curCl != null ? roundOpt(curSh * curCl, 1) : null;
+      if (aum != null) liveAumSum += aum;
+
+      const oldR = oldRowMap[c] || {};
+      rows.push({
+        code: c,
+        name: e.name || oldR.name || "",
+        full: e.full || oldR.full || e.name || "",
+        exch: e.exch || oldR.exch || "",
+        index: e.index || oldR.index || "",
+        note: e.gjd_note || oldR.note || "",
+        shares: curSh != null ? roundOpt(curSh, 2) : null,
+        d_shares: dSh,
+        flow1,
+        flow5,
+        flow20,
+        close: curCl,
+        aum,
+      });
+    }
+
+    if (livePriceCount > 0 && liveAumSum > 0) {
+      totalAum[n - 1] = roundOpt(liveAumSum, 1);
+      estASharePct[n - 1] = roundOpt((liveAumSum / aShareTotalMcap) * 100, 2);
+      G.live_price_synced = true;
+    }
+
+    const latestShares = totalShares[n - 1] || 0;
+    const prevShares = n >= 2 ? totalShares[n - 2] : latestShares;
+    const sumFlowTail = (k) =>
+      roundOpt(totalFlow.slice(-k).reduce((acc, v) => acc + (v || 0), 0), 2);
+
+    G.latest_date = dates[n - 1];
+    G.aggregate = {
+      total_shares: totalShares,
+      total_aum: totalAum,
+      total_flow: totalFlow,
+      cum_flow: cumFlow,
+      est_a_share_pct: estASharePct,
+    };
+    G.rows = rows;
+    G.summary = {
+      ...(G.summary || {}),
+      latest_date: dates[n - 1],
+      etf_count: etfs.length,
+      total_shares_yi: latestShares,
+      d_total_shares_yi: roundOpt(latestShares - prevShares, 2),
+      total_aum_yi: totalAum[n - 1] || 0,
+      flow_1d_yi: totalFlow[n - 1] || 0,
+      flow_5d_yi: sumFlowTail(5),
+      flow_20d_yi: sumFlowTail(20),
+      cum_flow_yi: cumFlow[n - 1] || 0,
+      monitored_a_share_pct: estASharePct[n - 1] || 0,
+      a_share_total_mcap_yi: aShareTotalMcap,
+    };
+  }
+
+  function syncNationalTeamLive(D, tq, bars300, syncTime, synced) {
+    const G = D.national_team;
+    if (!G || !G.etfs || !G.etfs.length || !G.dates || !G.dates.length) return;
+    if (!Object.keys(tq).length) return;
+
+    const estAllAMcap =
+      tq.sh000300 && tq.sh000300.mcap_yi > 100000
+        ? roundOpt(tq.sh000300.mcap_yi / 0.52, 0)
+        : (G.summary && G.summary.a_share_total_mcap_yi) || 950000;
+
+    const lastNtDate = G.dates[G.dates.length - 1];
+    const cstDate = syncTime.slice(0, 10);
+    const cstHour = Number(syncTime.slice(11, 13)) || 0;
+
+    // Collect live settled ETF shares from Tencent quote field [72]
+    let validShares = 0;
+    let changedCount = 0;
+    let newSum = 0;
+    let prevSum = 0;
+    const prevMap = {};
+    const prevCloseMap = {};
+    for (const e of G.etfs) {
+      const c = e.code;
+      const sObj = (G.series && G.series[c]) || {};
+      const shArr = sObj.shares || [];
+      const clArr = sObj.close || [];
+      let prevSh = null;
+      for (let i = shArr.length - 1; i >= 0; i--) {
+        if (shArr[i] != null) { prevSh = Number(shArr[i]); break; }
+      }
+      let prevCl = null;
+      for (let i = clArr.length - 1; i >= 0; i--) {
+        if (clArr[i] != null) { prevCl = Number(clArr[i]); break; }
+      }
+      prevMap[c] = prevSh;
+      prevCloseMap[c] = prevCl;
+      const q = tq[c];
+      if (q && q.shares_yi != null && q.shares_yi > 0) {
+        validShares++;
+        newSum += q.shares_yi;
+        if (prevSh != null) {
+          prevSum += prevSh;
+          if (Math.abs(q.shares_yi - prevSh) >= 0.005) changedCount++;
+        }
+      }
+    }
+
+    const sharesChanged = validShares >= Math.max(8, G.etfs.length - 4) && (changedCount >= 2 || Math.abs(newSum - prevSum) >= 0.05);
+
+    // Determine the exact settled trading date represented by Tencent vals[72]
+    let settledDate = null;
+    let usePrevCloseForFlow = false;
+    if (Array.isArray(bars300) && bars300.length >= 2) {
+      const lastBarDate = bars300[bars300.length - 1].date;
+      const prevBarDate = bars300[bars300.length - 2].date;
+      if (lastBarDate < cstDate) {
+        settledDate = lastBarDate;
+        usePrevCloseForFlow = false;
+      } else if (lastBarDate === cstDate) {
+        if (cstHour < 20) {
+          // Intraday / pre-settlement: ETF shares reflect previous trading day T-1
+          settledDate = prevBarDate;
+          usePrevCloseForFlow = true;
+        } else if (lastNtDate === prevBarDate && sharesChanged) {
+          // After 20:00 CST and shares already differ from T-1 -> T has settled
+          settledDate = lastBarDate;
+          usePrevCloseForFlow = false;
+        } else if (cstHour >= 23 && sharesChanged) {
+          settledDate = lastBarDate;
+          usePrevCloseForFlow = false;
+        } else {
+          settledDate = prevBarDate;
+          usePrevCloseForFlow = true;
+        }
+      }
+    } else {
+      // Fallback if sh000300 kline failed: derive from quote_date
+      const anyQuoteDate = (tq["510300"] && tq["510300"].quote_date) || (tq.sh000300 && tq.sh000300.quote_date);
+      if (anyQuoteDate && anyQuoteDate < cstDate) {
+        settledDate = anyQuoteDate;
+      }
+    }
+
+    if (settledDate && settledDate > lastNtDate && sharesChanged) {
+      G.dates.push(settledDate);
+      for (const e of G.etfs) {
+        const c = e.code;
+        if (!G.series[c]) G.series[c] = { shares: [], close: [], flow: [] };
+        const sObj = G.series[c];
+        sObj.shares = sObj.shares || [];
+        sObj.close = sObj.close || [];
+        sObj.flow = sObj.flow || [];
+
+        const prevSh = prevMap[c];
+        const prevCl = prevCloseMap[c];
+        const q = tq[c];
+        const newSh = q && q.shares_yi != null && q.shares_yi > 0 ? q.shares_yi : prevSh;
+        let refClose = prevCl;
+        if (q) {
+          if (usePrevCloseForFlow && q.last_close > 0) refClose = roundOpt(q.last_close, 3);
+          else if (q.price > 0) refClose = roundOpt(q.price, 3);
+        }
+        const newFl =
+          newSh != null && prevSh != null && refClose != null
+            ? roundOpt((newSh - prevSh) * refClose, 2)
+            : 0;
+        sObj.shares.push(newSh != null ? roundOpt(newSh, 4) : null);
+        sObj.close.push(refClose != null ? roundOpt(refClose, 3) : null);
+        sObj.flow.push(newFl);
+      }
+      G.live_shares_synced = true;
+      G.updated = syncTime + " (实时直连)";
+      recomputeNationalTeamState(G, tq, estAllAMcap);
+      synced.push(`国家队${validShares}只ETF份额(${settledDate})`);
+      return;
+    }
+
+    if (validShares >= Math.max(8, G.etfs.length - 4) && settledDate && settledDate <= lastNtDate) {
+      G.live_shares_verified = true;
+    }
+
+    // Even when share date is already latest, refresh intraday live ETF prices & AUM consistently
+    recomputeNationalTeamState(G, tq, estAllAMcap);
+    if (G.live_price_synced) {
+      synced.push(`国家队${G.etfs.length}只ETF实时价`);
+    }
+  }
+
   /* ==================== Master Live Sync Entry ==================== */
   async function syncLiveMarketData(baseData, pageMode) {
     const D = JSON.parse(JSON.stringify(baseData));
@@ -1646,10 +1934,11 @@
       const tq = quotesRes.status === "fulfilled" ? quotesRes.value : {};
 
       // 1. Update Module 1 (沪深300全收益 tail extension via live sh000300 daily returns)
-      if (csi300Res.status === "fulfilled" && D.convergence && D.convergence.dates.length) {
+      const merged300 = csi300Res.status === "fulfilled" ? mergeIntradayBar(csi300Res.value, tq.sh000300) : null;
+      if (merged300 && D.convergence && D.convergence.dates.length) {
         try {
           const c = D.convergence;
-          let bars300 = mergeIntradayBar(csi300Res.value, tq.sh000300);
+          const bars300 = merged300;
           const lastBaseDate = c.dates[c.dates.length - 1];
           const idxAnchor = bars300.findIndex((b) => b.date === lastBaseDate);
           if (idxAnchor >= 0 && idxAnchor < bars300.length - 1) {
@@ -1698,33 +1987,11 @@
         }
       }
 
-      // 2. Update Module 2 (National Team 16 ETFs live prices & real-time AUM)
-      if (Object.keys(tq).length && D.national_team && D.national_team.rows) {
-        let liveAum = 0;
-        let updatedCount = 0;
-        for (const r of D.national_team.rows) {
-          const q = tq[r.code];
-          if (q && q.price > 0) {
-            r.close = roundOpt(q.price, 3);
-            if (r.shares != null) {
-              r.aum = roundOpt(r.shares * q.price, 1);
-              liveAum += r.aum;
-            }
-            updatedCount++;
-          } else if (r.aum != null) {
-            liveAum += r.aum;
-          }
-        }
-        if (updatedCount > 0 && liveAum > 0) {
-          D.national_team.summary.total_aum_yi = roundOpt(liveAum, 1);
-          if (tq.sh000300 && tq.sh000300.mcap_yi > 100000) {
-            const estAllA = roundOpt(tq.sh000300.mcap_yi / 0.52, 0);
-            D.national_team.summary.a_share_total_mcap_yi = estAllA;
-            D.national_team.summary.monitored_a_share_pct = roundOpt((liveAum / estAllA) * 100, 2);
-          }
-          D.national_team.live_price_synced = true;
-          synced.push(`国家队${updatedCount}只ETF实时价`);
-        }
+      // 2. Update Module 2 (National Team 16 ETFs live settled shares + flows + live prices & AUM)
+      try {
+        syncNationalTeamLive(D, tq, merged300, syncTime, synced);
+      } catch (e) {
+        failed.push("国家队ETF(" + e.message + ")");
       }
 
       // 3. Update Module 3 (科创50)

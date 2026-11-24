@@ -749,8 +749,17 @@
     const S = G.summary;
     const dates = G.dates;
     const agg = G.aggregate;
+    const gjdSyncLabel = G.live_shares_synced
+      ? " · 份额/价格已实时直连"
+      : G.live_price_synced && G.live_shares_verified
+        ? " · 份额已核验 · 价格实时直连"
+        : G.live_price_synced
+          ? " · 价格/规模已实时直连"
+          : G.sse_verified_date
+            ? " · 上交所已核验"
+            : "";
     $("gjdDateBadge").textContent =
-      `份额截至：${G.latest_date}（${S.etf_count}只宽基ETF${G.live_price_synced ? " · 价格/规模已实时直连" : G.sse_verified_date ? " · 上交所已核验" : ""}）`;
+      `份额截至：${G.latest_date}（${S.etf_count}只宽基ETF${gjdSyncLabel}）`;
 
     $("gjdStats").innerHTML = [
       ["监控组合总份额", fmt(S.total_shares_yi, 2) + " 亿份", `较上日 ${fmt(S.d_total_shares_yi, 2, true)} 亿份`, cls(S.d_total_shares_yi)],

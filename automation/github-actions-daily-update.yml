@@ -1,10 +1,21 @@
-name: Manual Baseline Snapshot Refresh
+name: Daily Market & National Team Data Sync
 
 on:
+  schedule:
+    # Mon-Fri 08:40 CST (morning briefing + overnight settled ETF shares catch-up)
+    - cron: "40 0 * * 1-5"
+    # Mon-Fri 15:35 CST (A-share market close snapshot)
+    - cron: "35 7 * * 1-5"
+    # Mon-Fri 23:45 CST (right after SSE/SZSE/etf.maomaoci-a.com publish daily National Team ETF shares & CITIC futures)
+    - cron: "45 15 * * 1-5"
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: market-dashboard-daily-update
+  cancel-in-progress: false
 
 jobs:
   update-data:
@@ -12,6 +23,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -21,13 +34,16 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run baseline snapshot script
+      - name: Run daily update script
         run: python -u scripts/update_daily.py
 
-      - name: Commit updated baseline data
+      - name: Commit and push updated data
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data/dashboard_data.json data/dashboard_data.js data/morning_briefing.json data/briefings/ data/etf_history_cache.json data/cache/ dist/market-dashboard-share.html dist/gold-share.html dist/yandongwei-share.html
-          git diff --cached --quiet || git commit -m "chore: manual baseline snapshot update ($(date -u +'%Y-%m-%d %H:%M UTC'))"
-          git push
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: scheduled market & national team update ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+            git pull --rebase origin main
+            git push origin main
+          fi

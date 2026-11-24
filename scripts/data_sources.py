@@ -203,6 +203,9 @@ def tencent_quote(codes: list[str]) -> dict[str, dict[str, Any]]:
         price = _f(3)
         last_close = _f(4)
         amount_wan = _f(37)
+        raw_dt = re.sub(r"[^0-9]", "", vals[30]) if len(vals) > 30 else ""
+        quote_date = f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:8]}" if len(raw_dt) >= 8 else None
+        raw_shares = _f(72) or _f(73) or _f(76)
         out[orig_key] = {
             "symbol": key,
             "name": vals[1],
@@ -210,6 +213,7 @@ def tencent_quote(codes: list[str]) -> dict[str, dict[str, Any]]:
             "price": price,
             "last_close": last_close,
             "open": _f(5),
+            "quote_date": quote_date,
             "change_amt": _f(31),
             "change_pct": _f(32),
             "high": _f(33),
@@ -225,6 +229,7 @@ def tencent_quote(codes: list[str]) -> dict[str, dict[str, Any]]:
             "limit_down": _f(48),
             "vol_ratio": _f(49),
             "pe_static": _f(52),
+            "shares_yi": round(raw_shares / 1e8, 4) if raw_shares > 1e7 else None,
             "is_stale": (amount_wan == 0 and price == last_close and price > 0),
         }
     return out
@@ -542,51 +547,181 @@ def fetch_national_team_bundle(cfg: dict[str, Any], cache_file: Path) -> dict[st
     etfs: list[dict[str, Any]] = data.get("etfs") or cfg["etfs"]
     series: dict[str, dict[str, list[float | None]]] = data.get("series", {})
     codes = [e["code"] for e in etfs]
+    sh_codes = [e["code"] for e in etfs if str(e.get("exch", "")).upper() == "SH"]
     sz_codes = {e["code"] for e in etfs if str(e.get("exch", "")).upper() == "SZ"}
 
-    # Check if official SZSE + SSE already have a newer trading day than upstream etf.maomaoci-a.com
+    # Check if official SSE + Tencent settled shares already have newer trading day(s) than upstream etf.maomaoci-a.com
     sse_verified_date = None
+    supplemented = False
     if dates:
         latest_day = dates[-1]
+        now_cst = datetime.now(CST)
+        today_cst = now_cst.strftime("%Y-%m-%d")
+
+        # Get recent A-share trading calendar from sh000300 daily K-line
+        recent_trading_days: list[str] = []
         try:
-            sz_date, sz_map = fetch_szse_etf_shares_latest(sz_codes)
-            if sz_date and sz_date > latest_day:
-                sh_map = fetch_sse_etf_shares_for_date(sz_date)
-                if sh_map and sz_map:
-                    tq_etfs = tencent_quote(codes)
-                    dates.append(sz_date)
-                    for e in etfs:
-                        c = e["code"]
-                        s_obj = series.setdefault(c, {"shares": [], "close": [], "flow": []})
-                        sh_arr = s_obj.setdefault("shares", [])
-                        cl_arr = s_obj.setdefault("close", [])
-                        fl_arr = s_obj.setdefault("flow", [])
-                        prev_sh = next((x for x in reversed(sh_arr) if x is not None), None)
-                        prev_cl = next((x for x in reversed(cl_arr) if x is not None), None)
-                        new_sh = sh_map.get(c) if str(e.get("exch", "")).upper() == "SH" else sz_map.get(c)
-                        q = tq_etfs.get(c)
-                        new_cl = round(q["price"], 3) if (q and q.get("price", 0) > 0) else prev_cl
-                        new_fl = (
-                            round((new_sh - prev_sh) * new_cl, 2)
-                            if (new_sh is not None and prev_sh is not None and new_cl is not None)
-                            else 0.0
-                        )
-                        sh_arr.append(round(new_sh, 2) if new_sh is not None else prev_sh)
-                        cl_arr.append(new_cl)
-                        fl_arr.append(new_fl)
-                    sse_verified_date = sz_date
-                    latest_day = sz_date
-            if sse_verified_date is None:
-                sse_map = fetch_sse_etf_shares_for_date(latest_day)
-                if sse_map:
-                    sse_verified_date = latest_day
+            bars_300, _ = tencent_kline("sh000300", period="day", adjust="", count=15)
+            recent_trading_days = [b["date"] for b in bars_300]
         except Exception:
+            recent_trading_days = []
+
+        tq_etfs: dict[str, dict[str, Any]] = {}
+        try:
+            tq_etfs = tencent_quote(codes)
+        except Exception:
+            tq_etfs = {}
+
+        # Include live quote date if sh000300 already opened today
+        q_dates = [q["quote_date"] for q in tq_etfs.values() if q.get("quote_date")]
+        if q_dates:
+            max_q_date = max(q_dates)
+            if max_q_date and (not recent_trading_days or max_q_date > recent_trading_days[-1]):
+                recent_trading_days.append(max_q_date)
+
+        newer_days = [d for d in recent_trading_days if d > latest_day]
+
+        def _get_close_for_day(code: str, target_day: str, prev_cl: float | None) -> float | None:
+            q = tq_etfs.get(code)
+            # Fast exact path: if target_day is yesterday's trading day and quote is today, use last_close
+            if q:
+                qd = q.get("quote_date")
+                if qd == target_day and q.get("price", 0) > 0:
+                    return round(float(q["price"]), 3)
+                if (
+                    len(recent_trading_days) >= 2
+                    and target_day == recent_trading_days[-2]
+                    and qd == recent_trading_days[-1]
+                    and q.get("last_close", 0) > 0
+                ):
+                    return round(float(q["last_close"]), 3)
+            try:
+                k_rows, _ = tencent_kline(code, period="day", adjust="qfq", count=15)
+                for kr in k_rows:
+                    if kr["date"] == target_day:
+                        return round(float(kr["close"]), 3)
+            except Exception:
+                pass
+            if q and q.get("price", 0) > 0:
+                return round(float(q["price"]), 3)
+            return prev_cl
+
+        def _append_day_shares(target_day: str, share_by_code: dict[str, float]) -> None:
+            nonlocal latest_day, supplemented
+            dates.append(target_day)
+            for e in etfs:
+                c = e["code"]
+                s_obj = series.setdefault(c, {"shares": [], "close": [], "flow": []})
+                sh_arr = s_obj.setdefault("shares", [])
+                cl_arr = s_obj.setdefault("close", [])
+                fl_arr = s_obj.setdefault("flow", [])
+                prev_sh = next((x for x in reversed(sh_arr) if x is not None), None)
+                prev_cl = next((x for x in reversed(cl_arr) if x is not None), None)
+                new_sh = share_by_code.get(c)
+                new_cl = _get_close_for_day(c, target_day, prev_cl)
+                new_fl = (
+                    round((new_sh - prev_sh) * new_cl, 2)
+                    if (new_sh is not None and prev_sh is not None and new_cl is not None)
+                    else 0.0
+                )
+                sh_arr.append(round(new_sh, 4) if new_sh is not None else prev_sh)
+                cl_arr.append(new_cl)
+                fl_arr.append(new_fl)
+            latest_day = target_day
+            supplemented = True
+
+        # Path A: Official SSE exact STAT_DATE + cross-verified Tencent/SZSE shares
+        for cand_day in newer_days:
+            try:
+                sh_map = fetch_sse_etf_shares_for_date(cand_day)
+            except Exception:
+                sh_map = {}
+            matched_sh = [c for c in sh_codes if c in sh_map]
+            if len(matched_sh) < max(1, len(sh_codes) - 2):
+                continue
+
+            # Cross-verify Tencent vals[72] shares against official SSE for cand_day
+            diffs = [
+                abs(tq_etfs[c]["shares_yi"] - sh_map[c])
+                for c in matched_sh
+                if c in tq_etfs and tq_etfs[c].get("shares_yi") is not None
+            ]
+            tq_matches_cand = bool(diffs) and sorted(diffs)[len(diffs) // 2] < 0.05
+
+            combined: dict[str, float] = {c: sh_map[c] for c in matched_sh}
+            if tq_matches_cand:
+                for c in sz_codes:
+                    if c in tq_etfs and tq_etfs[c].get("shares_yi") is not None:
+                        combined[c] = float(tq_etfs[c]["shares_yi"])
+            elif cand_day == newer_days[-1]:
+                # Fallback to SZSE official list only if values genuinely changed vs previous day
+                try:
+                    _, sz_map = fetch_szse_etf_shares_latest(sz_codes)
+                    for c in sz_codes:
+                        if c in sz_map:
+                            combined[c] = sz_map[c]
+                except Exception:
+                    pass
+
+            _append_day_shares(cand_day, combined)
+            sse_verified_date = cand_day
+
+        # Path B: If SSE was unreachable/empty (e.g., overseas runner), safely supplement latest settled day via Tencent vals[72]
+        if not supplemented and tq_etfs and recent_trading_days:
+            tq_share_map = {
+                c: float(tq_etfs[c]["shares_yi"])
+                for c in codes
+                if c in tq_etfs and tq_etfs[c].get("shares_yi") is not None
+            }
+            if len(tq_share_map) >= max(8, len(codes) - 4):
+                changed_cnt = 0
+                new_sum = 0.0
+                prev_sum = 0.0
+                for c, nv in tq_share_map.items():
+                    sh_arr = series.get(c, {}).get("shares", [])
+                    pv = next((x for x in reversed(sh_arr) if x is not None), None)
+                    new_sum += nv
+                    if pv is not None:
+                        prev_sum += float(pv)
+                        if abs(nv - float(pv)) >= 0.005:
+                            changed_cnt += 1
+                shares_changed = changed_cnt >= 2 or abs(new_sum - prev_sum) >= 0.05
+                settled_day = None
+                last_td = recent_trading_days[-1]
+                prev_td = recent_trading_days[-2] if len(recent_trading_days) >= 2 else None
+                if last_td < today_cst:
+                    settled_day = last_td
+                elif last_td == today_cst:
+                    if now_cst.hour < 20:
+                        settled_day = prev_td
+                    elif prev_td == latest_day and shares_changed:
+                        settled_day = last_td
+                    elif now_cst.hour >= 23 and shares_changed:
+                        settled_day = last_td
+                    else:
+                        settled_day = prev_td
+                if settled_day and settled_day > latest_day and shares_changed:
+                    _append_day_shares(settled_day, tq_share_map)
+                    source_note += "（已通过腾讯实时份额字段补齐最新清算交易日）"
+
+        # Fast single-request SSE verification when upstream is already up to date (skip slow 50-page SZSE crawl)
+        if sse_verified_date is None:
             try:
                 sse_map = fetch_sse_etf_shares_for_date(latest_day)
                 if sse_map:
                     sse_verified_date = latest_day
             except Exception:
                 sse_verified_date = None
+
+        if supplemented:
+            data["dates"] = dates
+            data["series"] = series
+            data["updated"] = now_cst_str()
+            try:
+                cache_file.parent.mkdir(parents=True, exist_ok=True)
+                cache_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
 
     # Compute daily aggregate series: total shares (亿份), total AUM (亿元), daily net flow (亿元), cumulative flow (亿元)
     n = len(dates)
